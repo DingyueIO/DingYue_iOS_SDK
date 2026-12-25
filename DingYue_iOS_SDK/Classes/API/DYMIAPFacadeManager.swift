@@ -29,6 +29,21 @@ class DYMIAPFacadeManager: NSObject {
         return _shouldUseStoreKit2
     }
     
+    // MARK: - Testability Hooks (internal, defaults to production implementations)
+    var receiptURLProvider: () -> URL? = { Bundle.main.appStoreReceiptURL }
+    var receiptRefresher: () async -> Bool = {
+        if #available(iOS 15.0, macOS 12.0, watchOS 8.0, tvOS 15.0, *) {
+            return await ReceiptRefreshHelper.refresh()
+        }
+        return false
+    }
+    var firstReceiptValidator: (_ receipt: String, _ product: SKProduct, _ completion: @escaping FirstReceiptCompletion) -> Void = { receipt, product, completion in
+        DYMobileSDK.validateReceiptFirst(receipt, for: product, completion: completion)
+    }
+    var recoverReceiptValidator: (_ receipt: String, _ completion: @escaping RecoverReceiptCompletion) -> Void = { receipt, completion in
+        DYMobileSDK.validateReceiptRecover(receipt, completion: completion)
+    }
+
     // MARK: - Singleton
     static let shared = DYMIAPFacadeManager()
     
@@ -72,10 +87,14 @@ class DYMIAPFacadeManager: NSObject {
                     if let products = products {
                         // 将 StoreKit 2 的 Product 转换为 DYMProductModel
                         let dymProducts = products.map { self.convertToDYMProductModel(from: $0) }
-                        completion(dymProducts, nil)
+                        self.dispatchOnMain {
+                            completion(dymProducts, nil)
+                        }
                     } else {
                         let dymError = DYMError(code: 500, message: error?.localizedDescription ?? "Unknown error")
-                        completion(nil, dymError)
+                        self.dispatchOnMain {
+                            completion(nil, dymError)
+                        }
                     }
                 }
             } else {
@@ -98,9 +117,7 @@ class DYMIAPFacadeManager: NSObject {
                         if let error = error {
                             // 处理错误 - 确保在主线程执行
                             let dymError = self.convertToDYMError(error)
-                            DispatchQueue.main.async {
-                                completion(.failure(dymError), nil)
-                            }
+                            self.dispatchPurchaseCompletion(.failure(dymError), response: nil, completion: completion)
                         } else if let result = result {
                             // 将 StoreKit 2 的购买结果转换为 V1 兼容的结果
                             if let product = product {
@@ -109,6 +126,9 @@ class DYMIAPFacadeManager: NSObject {
                                 // 如果没有 Product 信息，使用默认处理
                                 self.handleStoreKit2PurchaseResult(result, completion: completion)
                             }
+                        } else {
+                            let dymError = DYMError(code: .unknown, message: "Unknown purchase result")
+                            self.dispatchPurchaseCompletion(.failure(dymError), response: nil, completion: completion)
                         }
                     }
                 }
@@ -125,7 +145,11 @@ class DYMIAPFacadeManager: NSObject {
         if shouldUseStoreKit2 {
             // 使用 StoreKit 2 - 需要将 SKProduct 转换为 Product
             if #available(iOS 15.0, macOS 12.0, watchOS 8.0, tvOS 15.0, *) {
-                guard let skProduct = product, let completion = completion else { return }
+                guard let completion = completion else { return }
+                guard let skProduct = product else {
+                    dispatchPurchaseCompletion(.failure(.noProducts), response: nil, completion: completion)
+                    return
+                }
                 
                 // 通过产品 ID 获取 StoreKit 2 的 Product
                 Task {
@@ -136,9 +160,7 @@ class DYMIAPFacadeManager: NSObject {
                                 if let error = error {
                                     // 处理错误 - 确保在主线程执行
                                     let dymError = self.convertToDYMError(error)
-                                    DispatchQueue.main.async {
-                                        completion(.failure(dymError), nil)
-                                    }
+                                    self.dispatchPurchaseCompletion(.failure(dymError), response: nil, completion: completion)
                                 } else if let result = result {
                                     // 将 StoreKit 2 的购买结果转换为 V1 兼容的结果
                                     if let product = product {
@@ -147,19 +169,17 @@ class DYMIAPFacadeManager: NSObject {
                                         // 如果没有 Product 信息，使用默认处理
                                         self.handleStoreKit2PurchaseResult(result, completion: completion)
                                     }
+                                } else {
+                                    let dymError = DYMError(code: .unknown, message: "Unknown purchase result")
+                                    self.dispatchPurchaseCompletion(.failure(dymError), response: nil, completion: completion)
                                 }
                             }
                         } else {
-                            let error = DYMError.noProducts
-                            DispatchQueue.main.async {
-                                completion(.failure(error), nil)
-                            }
+                            self.dispatchPurchaseCompletion(.failure(.noProducts), response: nil, completion: completion)
                         }
                     } catch {
                         let dymError = self.convertToDYMError(error)
-                        DispatchQueue.main.async {
-                            completion(.failure(dymError), nil)
-                        }
+                        self.dispatchPurchaseCompletion(.failure(dymError), response: nil, completion: completion)
                     }
                 }
             } else {
@@ -250,6 +270,32 @@ class DYMIAPFacadeManager: NSObject {
         
         // 默认转换
         return DYMError(code: .failed, message: error.localizedDescription)
+    }
+    // MARK: - Main Thread Dispatch Helpers
+
+    private func dispatchOnMain(_ work: @escaping () -> Void) {
+        DispatchQueue.main.async(execute: work)
+    }
+
+    private func dispatchPurchaseCompletion(
+        _ result: DYMPurchaseResult,
+        response: [String: Any]?,
+        completion: @escaping PurchaseCompletion
+    ) {
+        dispatchOnMain {
+            completion(result, response)
+        }
+    }
+
+    private func dispatchRestoreCompletion(
+        receipt: String?,
+        response: [String: Any]?,
+        error: DYMError?,
+        completion: @escaping RestoreCompletion
+    ) {
+        dispatchOnMain {
+            completion(receipt, response, error)
+        }
     }
     
 
@@ -365,7 +411,7 @@ extension DYMIAPFacadeManager {
         let mockProduct = MockSKProduct(
             productIdentifier: transaction.productID,
             price: transaction.price?.description ?? "0.00",
-            priceLocale: Locale(identifier: "US_USD"),
+            priceLocale: Locale(identifier: "en_US"),
             localizedTitle: transaction.productID,
             localizedDescription: transaction.productID
         )
@@ -385,6 +431,116 @@ extension DYMIAPFacadeManager {
             transaction: mockTransaction
         )
     }
+
+    private struct StoreKit2ProductSnapshot: Sendable {
+        let price: String
+        let priceLocale: Locale
+        let displayName: String
+        let description: String
+        let quantity: Int
+    }
+
+    private struct ReceiptValidationOutcome: @unchecked Sendable {
+        let response: [String: Any]?
+        let error: Error?
+    }
+
+    private final class ReceiptRefreshHelper: NSObject, SKRequestDelegate, @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Bool, Never>?
+        private var request: SKReceiptRefreshRequest?
+        private var selfRetain: ReceiptRefreshHelper?
+
+        static func refresh() async -> Bool {
+            let helper = ReceiptRefreshHelper()
+            return await helper.start()
+        }
+
+        private func start() async -> Bool {
+            await withCheckedContinuation { continuation in
+                lock.lock()
+                self.continuation = continuation
+                self.selfRetain = self
+                lock.unlock()
+
+                DispatchQueue.main.async {
+                    let refreshRequest = SKReceiptRefreshRequest()
+                    refreshRequest.delegate = self
+
+                    self.lock.lock()
+                    guard self.continuation != nil else {
+                        self.lock.unlock()
+                        return
+                    }
+                    self.request = refreshRequest
+                    self.lock.unlock()
+
+                    refreshRequest.start()
+                }
+            }
+        }
+
+        private func finish(success: Bool) {
+            lock.lock()
+            let continuation = self.continuation
+            self.continuation = nil
+            self.request?.delegate = nil
+            self.request = nil
+            let retainedSelf = self.selfRetain
+            self.selfRetain = nil
+            lock.unlock()
+
+            _ = retainedSelf
+            continuation?.resume(returning: success)
+        }
+
+        func requestDidFinish(_ request: SKRequest) {
+            DYMLogManager.logMessage("DYMIAPFacadeManager: SKReceiptRefreshRequest finished successfully")
+            finish(success: true)
+        }
+
+        func request(_ request: SKRequest, didFailWithError error: Error) {
+            DYMLogManager.logError("DYMIAPFacadeManager: SKReceiptRefreshRequest failed - \(error.localizedDescription)")
+            finish(success: false)
+        }
+    }
+
+    private func createPurchaseDetail(
+        from transaction: Transaction,
+        product: SKProduct,
+        quantity: Int,
+        receipt: String
+    ) -> DYMPurchaseDetail {
+        let mockTransaction = MockSKPaymentTransaction(
+            transactionIdentifier: transaction.id.description,
+            transactionDate: transaction.purchaseDate,
+            transactionState: .purchased
+        )
+
+        return DYMPurchaseDetail(
+            productId: transaction.productID,
+            quantity: quantity,
+            product: product,
+            receipt: receipt,
+            transaction: mockTransaction
+        )
+    }
+
+    private func validateFirstReceipt(_ receipt: String, for product: SKProduct) async -> ReceiptValidationOutcome {
+        await withCheckedContinuation { continuation in
+            firstReceiptValidator(receipt, product) { response, error in
+                continuation.resume(returning: ReceiptValidationOutcome(response: response, error: error))
+            }
+        }
+    }
+
+    private func validateRecoverReceipt(_ receipt: String) async -> ReceiptValidationOutcome {
+        await withCheckedContinuation { continuation in
+            recoverReceiptValidator(receipt) { response, error in
+                continuation.resume(returning: ReceiptValidationOutcome(response: response, error: error))
+            }
+        }
+    }
     
     /// 验证交易
     /// - Parameter result: 验证结果
@@ -403,75 +559,8 @@ extension DYMIAPFacadeManager {
     /// - Parameters:
     ///   - result: StoreKit 2 购买结果
     ///   - completion: V1 兼容的回调
-    private func handleStoreKit2PurchaseResult(_ result: Product.PurchaseResult, completion: @escaping PurchaseCompletion) {
-        let createPurchaseDetail = { [weak self] (transaction: Transaction, receipt: String) -> DYMPurchaseDetail? in
-            guard let self = self else { return nil }
-            return self.convertToDYMPurchaseDetail(from: transaction, receipt: receipt)
-        }
-        
-        switch result {
-        case .success(let verification):
-            Task {
-                do {
-                    let transaction = try checkVerified(verification)
-                    
-                    // 获取收据
-                    guard let receipt = await getReceipt() else {
-                        let error = DYMError(code: 103, message: "Failed to get receipt")
-                        completion(.failure(error), nil)
-                        return
-                    }
-                    
-                    // 验证收据 - 使用默认值
-                    let mockProduct = MockSKProduct(
-                        productIdentifier: transaction.productID,
-                        price: transaction.price?.description ?? "0.00",
-                        priceLocale: Locale(identifier: "US_USD"),
-                        localizedTitle: transaction.productID,
-                        localizedDescription: transaction.productID
-                    )
-                    DYMobileSDK.validateReceiptFirst(receipt, for: mockProduct) { firstReceiptVerifyMobileResponse, error in
-                        // 确保回调在主线程执行，避免 UI 操作在后台线程
-                        DispatchQueue.main.async {
-                            if let err = error {
-                                let dymError = DYMError(err)
-                                completion(.failure(dymError), nil)
-                            } else {
-                                // 使用 Transaction 和 Product 信息创建购买详情
-                                if let purchaseDetail = createPurchaseDetail(transaction, receipt) {
-                                    completion(.succeed(purchaseDetail), firstReceiptVerifyMobileResponse)
-                                } else {
-                                    let error = DYMError(code: .unknown, message: "Failed to create purchase detail")
-                                    completion(.failure(error), nil)
-                                }
-                            }
-                        }
-                    }
-                    
-                } catch {
-                    let dymError = DYMError(code: 401, message: "Transaction verification failed")
-                    completion(.failure(dymError), nil)
-                }
-            }
-            
-        case .pending:
-            let error = DYMError(code: .paymentCancelled, message: "Purchase is pending")
-            DispatchQueue.main.async {
-                completion(.failure(error), nil)
-            }
-            
-        case .userCancelled:
-            let error = DYMError(code: .paymentCancelled, message: "User cancelled the purchase")
-            DispatchQueue.main.async {
-                completion(.failure(error), nil)
-            }
-            
-        @unknown default:
-            let error = DYMError(code: .unknown, message: "Unknown error occurred")
-            DispatchQueue.main.async {
-                completion(.failure(error), nil)
-            }
-        }
+    func handleStoreKit2PurchaseResult(_ result: Product.PurchaseResult, completion: @escaping PurchaseCompletion) {
+        handleStoreKit2PurchaseResult(result, productInfo: nil, completion: completion)
     }
     
     /// 处理 StoreKit 2 购买结果（带 Product 信息）
@@ -479,81 +568,94 @@ extension DYMIAPFacadeManager {
     ///   - result: StoreKit 2 购买结果
     ///   - product: StoreKit 2 Product 对象
     ///   - completion: V1 兼容的回调
-    private func handleStoreKit2PurchaseResult(_ result: Product.PurchaseResult, product: Product, completion: @escaping PurchaseCompletion) {
-        // 创建本地函数来处理购买详情转换，避免 Sendable 警告
-        let createPurchaseDetail = { [weak self] (transaction: Transaction, receipt: String) -> DYMPurchaseDetail? in
-            guard let self = self else { return nil }
-            return self.convertToDYMPurchaseDetail(from: transaction, product: product, receipt: receipt)
-        }
+    func handleStoreKit2PurchaseResult(_ result: Product.PurchaseResult, product: Product, completion: @escaping PurchaseCompletion) {
+        let snapshot = StoreKit2ProductSnapshot(
+            price: product.price.description,
+            priceLocale: product.priceFormatStyle.locale,
+            displayName: product.displayName,
+            description: product.description,
+            quantity: self.productQuantity
+        )
+        handleStoreKit2PurchaseResult(result, productInfo: snapshot, completion: completion)
+    }
+
+    private func handleStoreKit2PurchaseResult(
+        _ result: Product.PurchaseResult,
+        productInfo: StoreKit2ProductSnapshot?,
+        completion: @escaping PurchaseCompletion
+    ) {
         switch result {
         case .success(let verification):
-            // 在 Task 开始前捕获需要的值，避免 Sendable 警告
-            let productId = product.id
-            let productPrice = product.price.description
-            let productPriceLocale = product.priceFormatStyle.locale
-            let productDisplayName = product.displayName
-            let productDescription = product.description
-            
             Task {
                 do {
-                    let transaction = try checkVerified(verification)
-                    
-                    // 获取收据
-                    guard let receipt = await getReceipt() else {
-                        let error = DYMError(code: 103, message: "Failed to get receipt")
-                        completion(.failure(error), nil)
+                    let transaction = try self.checkVerified(verification)
+
+                    // 获取收据（缺失时自动尝试 SKReceiptRefreshRequest 刷新）
+                    let receiptResult = await self.getReceiptWithRefreshStatus()
+                    guard var receipt = receiptResult.receipt else {
+                        let error = DYMError(code: 103, dymCode: .noReceipt, message: "Failed to get receipt")
+                        self.dispatchPurchaseCompletion(.failure(error), response: nil, completion: completion)
                         return
                     }
-                    
-                    // 验证收据 - 使用 Product 的完整信息
+
+                    let resolvedInfo = productInfo ?? StoreKit2ProductSnapshot(
+                        price: transaction.price?.description ?? "0.00",
+                        priceLocale: Locale(identifier: "en_US"),
+                        displayName: transaction.productID,
+                        description: transaction.productID,
+                        quantity: 1
+                    )
                     let mockProduct = MockSKProduct(
                         productIdentifier: transaction.productID,
-                        price: productPrice,
-                        priceLocale: productPriceLocale,
-                        localizedTitle: productDisplayName,
-                        localizedDescription: productDescription
+                        price: resolvedInfo.price,
+                        priceLocale: resolvedInfo.priceLocale,
+                        localizedTitle: resolvedInfo.displayName,
+                        localizedDescription: resolvedInfo.description
                     )
-                    DYMobileSDK.validateReceiptFirst(receipt, for: mockProduct) { firstReceiptVerifyMobileResponse, error in
-                        // 确保回调在主线程执行，避免 UI 操作在后台线程
-                        DispatchQueue.main.async {
-                            if let err = error {
-                                let dymError = DYMError(err)
-                                completion(.failure(dymError), nil)
-                            } else {
-                                // 使用 Transaction 和 Product 信息创建购买详情
-                                if let purchaseDetail = createPurchaseDetail(transaction, receipt) {
-                                    completion(.succeed(purchaseDetail), firstReceiptVerifyMobileResponse)
-                                } else {
-                                    let error = DYMError(code: .unknown, message: "Failed to create purchase detail")
-                                    completion(.failure(error), nil)
-                                }
-                            }
-                        }
+
+                    var outcome = await self.validateFirstReceipt(receipt, for: mockProduct)
+
+                    // 若读取的是尚未包含本次交易的旧收据且服务端验单失败，尝试刷新一次收据后重试
+                    if let err = outcome.error,
+                       !receiptResult.didRefresh,
+                       let dymErr = err as? DYMError,
+                       dymErr.dymCode == .failed,
+                       let updatedReceipt = await self.refreshAndReadReceipt(),
+                       updatedReceipt != receipt {
+                        receipt = updatedReceipt
+                        outcome = await self.validateFirstReceipt(receipt, for: mockProduct)
                     }
-                    
+
+                    if let err = outcome.error {
+                        let dymError = (err as? DYMError) ?? DYMError(err)
+                        self.dispatchPurchaseCompletion(.failure(dymError), response: nil, completion: completion)
+                    } else {
+                        await transaction.finish()
+                        let purchaseDetail = self.createPurchaseDetail(
+                            from: transaction,
+                            product: mockProduct,
+                            quantity: resolvedInfo.quantity,
+                            receipt: receipt
+                        )
+                        self.dispatchPurchaseCompletion(.succeed(purchaseDetail), response: outcome.response, completion: completion)
+                    }
                 } catch {
-                    let dymError = DYMError(code: 401, message: "Transaction verification failed")
-                    completion(.failure(dymError), nil)
+                    let dymError = (error as? DYMError) ?? DYMError(code: 401, message: "Transaction verification failed")
+                    self.dispatchPurchaseCompletion(.failure(dymError), response: nil, completion: completion)
                 }
             }
             
         case .pending:
             let error = DYMError(code: .paymentCancelled, message: "Purchase is pending")
-            DispatchQueue.main.async {
-                completion(.failure(error), nil)
-            }
+            dispatchPurchaseCompletion(.failure(error), response: nil, completion: completion)
             
         case .userCancelled:
             let error = DYMError(code: .paymentCancelled, message: "User cancelled the purchase")
-            DispatchQueue.main.async {
-                completion(.failure(error), nil)
-            }
+            dispatchPurchaseCompletion(.failure(error), response: nil, completion: completion)
             
         @unknown default:
             let error = DYMError(code: .unknown, message: "Unknown error occurred")
-            DispatchQueue.main.async {
-                completion(.failure(error), nil)
-            }
+            dispatchPurchaseCompletion(.failure(error), response: nil, completion: completion)
         }
     }
     
@@ -562,70 +664,92 @@ extension DYMIAPFacadeManager {
     ///   - hasValidTransactions: 是否有有效交易
     ///   - verificationErrors: 验证错误
     ///   - completion: V1 兼容的回调
-    private func handleStoreKit2RestoreResult(hasValidTransactions: Bool, verificationErrors: [Error], completion: @escaping RestoreCompletion) {
+    func handleStoreKit2RestoreResult(hasValidTransactions: Bool, verificationErrors: [Error], completion: @escaping RestoreCompletion) {
         if !verificationErrors.isEmpty {
             let error = DYMError(code: .failed, message: "Transaction verification failed")
-            DispatchQueue.main.async {
-                completion(nil, nil, error)
-            }
+            dispatchRestoreCompletion(receipt: nil, response: nil, error: error, completion: completion)
             return
         }
         
         if !hasValidTransactions {
-            let error = DYMError.noPurchased
-            DispatchQueue.main.async {
-                completion(nil, nil, error)
-            }
+            dispatchRestoreCompletion(receipt: nil, response: nil, error: .noPurchased, completion: completion)
             return
         }
         
         // 获取收据并验证
         Task {
-            guard let receipt = await getReceipt() else {
-                let error = DYMError(code: 103, message: "Failed to get receipt")
-                completion(nil, nil, error)
+            let receiptResult = await self.getReceiptWithRefreshStatus()
+            guard var receipt = receiptResult.receipt else {
+                let error = DYMError(code: 103, dymCode: .noReceipt, message: "Failed to get receipt")
+                self.dispatchRestoreCompletion(receipt: nil, response: nil, error: error, completion: completion)
                 return
             }
-            
-            DYMobileSDK.validateReceiptRecover(receipt) { recoverResponse, error in
-                // 确保回调在主线程执行，避免 UI 操作在后台线程
-                DispatchQueue.main.async {
-                    if let err = error {
-                        let dymError = DYMError(err)
-                        completion(nil, nil, dymError)
-                    } else {
-                        completion(receipt, recoverResponse, nil)
-                    }
-                }
+
+            var outcome = await self.validateRecoverReceipt(receipt)
+
+            // 若读取的是旧收据且服务端恢复验单失败，尝试刷新一次收据后重试
+            if let err = outcome.error,
+               !receiptResult.didRefresh,
+               let dymErr = err as? DYMError,
+               dymErr.dymCode == .failed,
+               let updatedReceipt = await self.refreshAndReadReceipt(),
+               updatedReceipt != receipt {
+                receipt = updatedReceipt
+                outcome = await self.validateRecoverReceipt(receipt)
+            }
+
+            if let err = outcome.error {
+                let dymError = (err as? DYMError) ?? DYMError(err)
+                self.dispatchRestoreCompletion(receipt: nil, response: nil, error: dymError, completion: completion)
+            } else {
+                self.dispatchRestoreCompletion(receipt: receipt, response: outcome.response, error: nil, completion: completion)
             }
         }
     }
     
-    /// 获取收据
+    /// 获取收据（文件缺失或为空时，先尝试 SKReceiptRefreshRequest 刷新）
     /// - Returns: 收据字符串
-    private func getReceipt() async -> String? {
-        // StoreKit 2 中，我们需要从 Bundle 中获取真实的收据
-        guard let appStoreReceiptURL = Bundle.main.appStoreReceiptURL else { 
-            return nil 
-        }
-        
-        guard FileManager.default.fileExists(atPath: appStoreReceiptURL.path) else { 
-            return nil 
+    func getReceipt() async -> String? {
+        return await getReceiptWithRefreshStatus().receipt
+    }
+
+    private func getReceiptWithRefreshStatus() async -> (receipt: String?, didRefresh: Bool) {
+        if let receipt = readReceiptFromDisk() {
+            return (receipt, false)
         }
 
-        var receiptData: Data?
-        do { 
-            receiptData = try Data(contentsOf: appStoreReceiptURL, options: .alwaysMapped) 
+        DYMLogManager.logMessage("DYMIAPFacadeManager: App Store receipt missing or empty, attempting SKReceiptRefreshRequest")
+        let refreshedReceipt = await refreshAndReadReceipt()
+        return (refreshedReceipt, true)
+    }
+
+    private func refreshAndReadReceipt() async -> String? {
+        _ = await receiptRefresher()
+        return readReceiptFromDisk()
+    }
+
+    private func readReceiptFromDisk() -> String? {
+        guard let appStoreReceiptURL = receiptURLProvider() else {
+            return nil
+        }
+
+        guard FileManager.default.fileExists(atPath: appStoreReceiptURL.path) else {
+            return nil
+        }
+
+        let receiptData: Data
+        do {
+            receiptData = try Data(contentsOf: appStoreReceiptURL, options: .alwaysMapped)
         } catch {
-            print("Couldn't read receipt data: \(error)")
+            DYMLogManager.logError("DYMIAPFacadeManager: Couldn't read receipt data - \(error.localizedDescription)")
             return nil
         }
 
-        guard let receipt = receiptData?.base64EncodedString() else {
-            print("Failed to encode receipt data")
+        guard !receiptData.isEmpty else {
+            DYMLogManager.logMessage("DYMIAPFacadeManager: Receipt file is empty")
             return nil
         }
-        
-        return receipt
+
+        return receiptData.base64EncodedString()
     }
 }

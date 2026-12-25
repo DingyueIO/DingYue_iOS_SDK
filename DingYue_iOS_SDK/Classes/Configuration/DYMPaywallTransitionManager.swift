@@ -30,6 +30,92 @@ import UIKit
             return nil // 使用系统默认转场
         }
     }
+
+    /// 创建按页面实例独立持有的转场代理，用于支持标准 UIKit 交互式手势退场，同时保留 `.fullScreen` 生命周期。
+    func makeInteractiveTransitionDelegate(for style: DYMPaywallConfig.PresentationStyle) -> DYMPaywallInteractiveTransitionDelegate? {
+        switch style {
+        case .push, .bottomSheetFullScreen, .circleSpread:
+            return DYMPaywallInteractiveTransitionDelegate(presentationStyle: style)
+        case .bottomSheet, .modal:
+            return nil
+        }
+    }
+}
+
+// MARK: - 交互式退场方向与独立转场代理
+enum DYMPaywallInteractiveDismissDirection {
+    case down
+    case right
+}
+
+final class DYMPaywallInteractiveTransitionDelegate: NSObject, UIViewControllerTransitioningDelegate {
+    let presentationStyle: DYMPaywallConfig.PresentationStyle
+    private(set) var interactionController: UIPercentDrivenInteractiveTransition?
+    private(set) var dismissDirection: DYMPaywallInteractiveDismissDirection?
+
+    init(presentationStyle: DYMPaywallConfig.PresentationStyle) {
+        self.presentationStyle = presentationStyle
+        super.init()
+    }
+
+    var isInteractiveDismissActive: Bool {
+        return interactionController != nil
+    }
+
+    func beginInteractiveDismiss(direction: DYMPaywallInteractiveDismissDirection) -> UIPercentDrivenInteractiveTransition {
+        let controller = UIPercentDrivenInteractiveTransition()
+        self.interactionController = controller
+        self.dismissDirection = direction
+        return controller
+    }
+
+    func clearInteractiveDismiss() {
+        self.interactionController = nil
+        self.dismissDirection = nil
+    }
+
+    func animationController(forPresented presented: UIViewController, presenting: UIViewController, source: UIViewController) -> UIViewControllerAnimatedTransitioning? {
+        switch presentationStyle {
+        case .push:
+            return DYMPushPresentAnimator()
+        case .bottomSheetFullScreen:
+            return DYMBottomSheetFullScreenPresentAnimator()
+        case .circleSpread:
+            return DYMCircleSpreadPresentAnimator()
+        case .bottomSheet, .modal:
+            return nil
+        }
+    }
+
+    func animationController(forDismissed dismissed: UIViewController) -> UIViewControllerAnimatedTransitioning? {
+        if let direction = dismissDirection, interactionController != nil {
+            switch direction {
+            case .down:
+                return DYMBottomSheetFullScreenDismissAnimator()
+            case .right:
+                return DYMPushDismissAnimator()
+            }
+        }
+
+        switch presentationStyle {
+        case .push:
+            return DYMPushDismissAnimator()
+        case .bottomSheetFullScreen:
+            return DYMBottomSheetFullScreenDismissAnimator()
+        case .circleSpread:
+            return DYMCircleSpreadDismissAnimator()
+        case .bottomSheet, .modal:
+            return nil
+        }
+    }
+
+    func interactionControllerForPresentation(using animator: UIViewControllerAnimatedTransitioning) -> UIViewControllerInteractiveTransitioning? {
+        return nil
+    }
+
+    func interactionControllerForDismissal(using animator: UIViewControllerAnimatedTransitioning) -> UIViewControllerInteractiveTransitioning? {
+        return interactionController
+    }
 }
 
 // MARK: - Push 转场动画代理
@@ -65,25 +151,41 @@ class DYMPushPresentAnimator: NSObject, UIViewControllerAnimatedTransitioning {
     }
     
     func animateTransition(using transitionContext: UIViewControllerContextTransitioning) {
-        guard let toView = transitionContext.view(forKey: .to),
-              let fromView = transitionContext.view(forKey: .from) else { 
-            return 
+        guard let toView = transitionContext.view(forKey: .to) else {
+            transitionContext.completeTransition(false)
+            return
         }
         
         let containerView = transitionContext.containerView
         containerView.backgroundColor = .clear
         
         // 确保背景视图保持可见
-        containerView.insertSubview(toView, aboveSubview: fromView)
+        if let fromView = transitionContext.view(forKey: .from), fromView.superview === containerView {
+            containerView.insertSubview(toView, aboveSubview: fromView)
+        } else {
+            containerView.addSubview(toView)
+        }
+
+        let finalFrame: CGRect
+        if let toVC = transitionContext.viewController(forKey: .to) {
+            let contextFinalFrame = transitionContext.finalFrame(for: toVC)
+            finalFrame = contextFinalFrame.isEmpty ? containerView.bounds : contextFinalFrame
+        } else {
+            finalFrame = containerView.bounds
+        }
         
         // 设置初始位置（从右侧进入）
-        toView.frame = CGRect(x: containerView.bounds.width, y: 0, width: containerView.bounds.width, height: containerView.bounds.height)
+        toView.frame = CGRect(x: containerView.bounds.width, y: finalFrame.origin.y, width: finalFrame.width, height: finalFrame.height)
         
         // 执行动画
         UIView.animate(withDuration: transitionDuration(using: transitionContext), delay: 0, options: .curveEaseInOut, animations: {
-            toView.frame = containerView.bounds
+            toView.frame = finalFrame
         }) { _ in
-            transitionContext.completeTransition(!transitionContext.transitionWasCancelled)
+            let didComplete = !transitionContext.transitionWasCancelled
+            if !didComplete {
+                toView.removeFromSuperview()
+            }
+            transitionContext.completeTransition(didComplete)
         }
     }
 }
@@ -95,18 +197,46 @@ class DYMPushDismissAnimator: NSObject, UIViewControllerAnimatedTransitioning {
     }
     
     func animateTransition(using transitionContext: UIViewControllerContextTransitioning) {
-        guard let fromView = transitionContext.view(forKey: .from),
-              let toView = transitionContext.view(forKey: .to) else { return }
+        guard let fromView = transitionContext.view(forKey: .from) else {
+            transitionContext.completeTransition(false)
+            return
+        }
         
         let containerView = transitionContext.containerView
-        containerView.insertSubview(toView, belowSubview: fromView)
         containerView.backgroundColor = .clear
+
+        let toView = transitionContext.view(forKey: .to)
+        var insertedToView = false
+        if let toView = toView {
+            if let toVC = transitionContext.viewController(forKey: .to) {
+                let contextFinalFrame = transitionContext.finalFrame(for: toVC)
+                toView.frame = contextFinalFrame.isEmpty ? containerView.bounds : contextFinalFrame
+            } else {
+                toView.frame = containerView.bounds
+            }
+            if toView.superview == nil {
+                containerView.insertSubview(toView, belowSubview: fromView)
+                insertedToView = true
+            } else if toView.superview === containerView {
+                containerView.insertSubview(toView, belowSubview: fromView)
+            }
+        }
+
+        let initialFrame = fromView.frame
+        let animationOptions: UIView.AnimationOptions = transitionContext.isInteractive ? .curveLinear : .curveEaseInOut
         
         // 执行动画（向右侧退出）
-        UIView.animate(withDuration: transitionDuration(using: transitionContext), delay: 0, options: .curveEaseInOut, animations: {
-            fromView.frame = CGRect(x: fromView.bounds.width, y: 0, width: fromView.bounds.width, height: fromView.bounds.height)
+        UIView.animate(withDuration: transitionDuration(using: transitionContext), delay: 0, options: animationOptions, animations: {
+            fromView.frame = CGRect(x: containerView.bounds.width, y: initialFrame.origin.y, width: initialFrame.width, height: initialFrame.height)
         }) { _ in
-            transitionContext.completeTransition(!transitionContext.transitionWasCancelled)
+            let didComplete = !transitionContext.transitionWasCancelled
+            if !didComplete {
+                fromView.frame = initialFrame
+                if insertedToView {
+                    toView?.removeFromSuperview()
+                }
+            }
+            transitionContext.completeTransition(didComplete)
         }
     }
 }
@@ -144,24 +274,40 @@ class DYMBottomSheetFullScreenPresentAnimator: NSObject, UIViewControllerAnimate
     }
     
     func animateTransition(using transitionContext: UIViewControllerContextTransitioning) {
-        guard let toView = transitionContext.view(forKey: .to),
-              let fromView = transitionContext.view(forKey: .from) else {
+        guard let toView = transitionContext.view(forKey: .to) else {
+            transitionContext.completeTransition(false)
             return
         }
         
         let containerView = transitionContext.containerView
         containerView.backgroundColor = .clear
         // 确保背景视图保持可见
-        containerView.insertSubview(toView, aboveSubview: fromView)
+        if let fromView = transitionContext.view(forKey: .from), fromView.superview === containerView {
+            containerView.insertSubview(toView, aboveSubview: fromView)
+        } else {
+            containerView.addSubview(toView)
+        }
+
+        let finalFrame: CGRect
+        if let toVC = transitionContext.viewController(forKey: .to) {
+            let contextFinalFrame = transitionContext.finalFrame(for: toVC)
+            finalFrame = contextFinalFrame.isEmpty ? containerView.bounds : contextFinalFrame
+        } else {
+            finalFrame = containerView.bounds
+        }
         
         // 设置初始位置（从底部进入）
-        toView.frame = CGRect(x: 0, y: containerView.bounds.height, width: containerView.bounds.width, height: containerView.bounds.height)
+        toView.frame = CGRect(x: finalFrame.origin.x, y: containerView.bounds.height, width: finalFrame.width, height: finalFrame.height)
         
         // 执行动画
         UIView.animate(withDuration: transitionDuration(using: transitionContext), delay: 0, options: .curveEaseOut, animations: {
-            toView.frame = containerView.bounds
+            toView.frame = finalFrame
         }) { _ in
-            transitionContext.completeTransition(!transitionContext.transitionWasCancelled)
+            let didComplete = !transitionContext.transitionWasCancelled
+            if !didComplete {
+                toView.removeFromSuperview()
+            }
+            transitionContext.completeTransition(didComplete)
         }
     }
 }
@@ -172,23 +318,49 @@ class DYMBottomSheetFullScreenDismissAnimator: NSObject, UIViewControllerAnimate
         return 0.3
     }
     func animateTransition(using transitionContext: UIViewControllerContextTransitioning) {
-        guard let fromView = transitionContext.view(forKey: .from),
-              let toView = transitionContext.view(forKey: .to) else {
+        guard let fromView = transitionContext.view(forKey: .from) else {
+            transitionContext.completeTransition(false)
             return
         }
         let containerView = transitionContext.containerView
-        containerView.insertSubview(toView, belowSubview: fromView)
         containerView.backgroundColor = .clear
+
+        let toView = transitionContext.view(forKey: .to)
+        var insertedToView = false
+        if let toView = toView {
+            if let toVC = transitionContext.viewController(forKey: .to) {
+                let contextFinalFrame = transitionContext.finalFrame(for: toVC)
+                toView.frame = contextFinalFrame.isEmpty ? containerView.bounds : contextFinalFrame
+            } else {
+                toView.frame = containerView.bounds
+            }
+            if toView.superview == nil {
+                containerView.insertSubview(toView, belowSubview: fromView)
+                insertedToView = true
+            } else if toView.superview === containerView {
+                containerView.insertSubview(toView, belowSubview: fromView)
+            }
+        }
+
+        let initialFrame = fromView.frame
+        let animationOptions: UIView.AnimationOptions = transitionContext.isInteractive ? .curveLinear : .curveEaseIn
         
         UIView.animate(withDuration: transitionDuration(using: transitionContext),
                        delay: 0,
-                       options: .curveEaseIn,
+                       options: animationOptions,
                        animations: {
-            fromView.frame = CGRect(x: 0, y: fromView.bounds.height,
-                                    width: fromView.bounds.width,
-                                    height: fromView.bounds.height)
+            fromView.frame = CGRect(x: initialFrame.origin.x, y: containerView.bounds.height,
+                                    width: initialFrame.width,
+                                    height: initialFrame.height)
         }) { _ in
-            transitionContext.completeTransition(!transitionContext.transitionWasCancelled)
+            let didComplete = !transitionContext.transitionWasCancelled
+            if !didComplete {
+                fromView.frame = initialFrame
+                if insertedToView {
+                    toView?.removeFromSuperview()
+                }
+            }
+            transitionContext.completeTransition(didComplete)
         }
     }
 }
@@ -227,17 +399,28 @@ class DYMCircleSpreadPresentAnimator: NSObject, UIViewControllerAnimatedTransiti
     }
     
     func animateTransition(using transitionContext: UIViewControllerContextTransitioning) {
-        guard let toView = transitionContext.view(forKey: .to),
-              let fromView = transitionContext.view(forKey: .from) else { return }
+        guard let toView = transitionContext.view(forKey: .to) else {
+            transitionContext.completeTransition(false)
+            return
+        }
         
         let containerView = transitionContext.containerView
         containerView.backgroundColor = .clear
         
         // 设置视图的基本位置
-        toView.frame = containerView.bounds
+        if let toVC = transitionContext.viewController(forKey: .to) {
+            let contextFinalFrame = transitionContext.finalFrame(for: toVC)
+            toView.frame = contextFinalFrame.isEmpty ? containerView.bounds : contextFinalFrame
+        } else {
+            toView.frame = containerView.bounds
+        }
         
         // 添加视图到容器，确保背景视图在下方
-        containerView.insertSubview(toView, aboveSubview: fromView)
+        if let fromView = transitionContext.view(forKey: .from), fromView.superview === containerView {
+            containerView.insertSubview(toView, aboveSubview: fromView)
+        } else {
+            containerView.addSubview(toView)
+        }
         
         // 计算扩散的起始点（屏幕中心）
         let startPoint = CGPoint(x: containerView.bounds.width / 2, y: containerView.bounds.height / 2)
@@ -286,11 +469,10 @@ class DYMCircleSpreadDismissAnimator: NSObject, UIViewControllerAnimatedTransiti
     }
     
     func animateTransition(using transitionContext: UIViewControllerContextTransitioning) {
-        guard let fromView = transitionContext.view(forKey: .from),
-              let toView = transitionContext.view(forKey: .to) else { 
-            print("No fromView or toView found in dismiss animator")
+        guard let fromView = transitionContext.view(forKey: .from) else {
+            print("No fromView found in dismiss animator")
             transitionContext.completeTransition(false)
-            return 
+            return
         }
         
         // 添加状态检查
@@ -301,8 +483,18 @@ class DYMCircleSpreadDismissAnimator: NSObject, UIViewControllerAnimatedTransiti
         }
         
         let containerView = transitionContext.containerView
-        containerView.insertSubview(toView, belowSubview: fromView)
         containerView.backgroundColor = .clear
+        if let toView = transitionContext.view(forKey: .to) {
+            if let toVC = transitionContext.viewController(forKey: .to) {
+                let contextFinalFrame = transitionContext.finalFrame(for: toVC)
+                toView.frame = contextFinalFrame.isEmpty ? containerView.bounds : contextFinalFrame
+            } else {
+                toView.frame = containerView.bounds
+            }
+            if toView.superview == nil || toView.superview === containerView {
+                containerView.insertSubview(toView, belowSubview: fromView)
+            }
+        }
         
         // 计算收缩的结束点（屏幕中心）
         let endPoint = CGPoint(x: containerView.bounds.width / 2, y: containerView.bounds.height / 2)

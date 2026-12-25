@@ -58,10 +58,14 @@ class DYMIAPManagerV2: NSObject, @unchecked Sendable {
             do {
                 let products = try await Product.products(for: Array(productIdentifiers))
                 DYMLogManager.logMessage("DYMIAPManagerV2: Successfully loaded \(products.count) products")
-                completion(products, nil)
+                DispatchQueue.main.async {
+                    completion(products, nil)
+                }
             } catch {
                 DYMLogManager.logError("DYMIAPManagerV2: Failed to load products - \(error.localizedDescription)")
-                completion(nil, error)
+                DispatchQueue.main.async {
+                    completion(nil, error)
+                }
             }
         }
     }
@@ -180,7 +184,14 @@ class DYMIAPManagerV2: NSObject, @unchecked Sendable {
         #if swift(>=5.3) && os(iOS) && !targetEnvironment(macCatalyst)
         if #available(iOS 14.0, *) {
             // StoreKit 2 中，兑换码页面通过 SKPaymentQueue 展示
-            SKPaymentQueue.default().presentCodeRedemptionSheet()
+            let present = {
+                SKPaymentQueue.default().presentCodeRedemptionSheet()
+            }
+            if Thread.isMainThread {
+                present()
+            } else {
+                DispatchQueue.main.async(execute: present)
+            }
         } else {
             print("Presenting code redemption sheet is available only for iOS 14 and higher.")
         }

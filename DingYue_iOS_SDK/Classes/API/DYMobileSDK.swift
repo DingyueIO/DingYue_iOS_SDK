@@ -308,11 +308,13 @@ import AdSupport
             controller.modalPresentationStyle = .fullScreen
         }
         
-        // 设置自定义转场动画
+        // 设置自定义转场动画（按实例持有交互式转场代理，保留 .fullScreen 生命周期同时支持手势交互退场）
         switch presentationStyle {
         case .push, .bottomSheetFullScreen, .circleSpread:
-            let transitionDelegate = DYMPaywallTransitionManager.shared.getTransitionDelegate(for: presentationStyle)
-            controller.transitioningDelegate = transitionDelegate
+            if let interactiveTransitionDelegate = DYMPaywallTransitionManager.shared.makeInteractiveTransitionDelegate(for: presentationStyle) {
+                controller.interactiveTransitionDelegate = interactiveTransitionDelegate
+                controller.transitioningDelegate = interactiveTransitionDelegate
+            }
         default:
             break
         }

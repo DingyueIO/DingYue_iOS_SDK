@@ -5,33 +5,59 @@
 //  Created by hua on 2022/6/24.
 //
 
-import Foundation
+import UIKit
 
-class ProgressView:NSObject {
-    static let shared:ProgressView = ProgressView()
-    lazy var progressView:UIView = {
+class ProgressView: NSObject {
+    static let shared: ProgressView = ProgressView()
+    lazy var progressView: UIView = {
         let baseView = UIView()
-        baseView.frame.size = UIScreen.main.bounds.size
+        baseView.translatesAutoresizingMaskIntoConstraints = false
         baseView.backgroundColor = .lightGray
         baseView.alpha = 0.3
         baseView.addSubview(activity)
-        activity.center = baseView.center
+        NSLayoutConstraint.activate([
+            activity.centerXAnchor.constraint(equalTo: baseView.centerXAnchor),
+            activity.centerYAnchor.constraint(equalTo: baseView.centerYAnchor)
+        ])
         return baseView
     }()
 
-    lazy var activity:UIActivityIndicatorView = {
+    lazy var activity: UIActivityIndicatorView = {
         let activity = UIActivityIndicatorView(style: .large)
-        activity.frame = CGRect(x: 0, y: 0, width: 60, height: 60)
+        activity.translatesAutoresizingMaskIntoConstraints = false
         activity.backgroundColor = .clear
         return activity
     }()
 
-    class func show(rootViewConroller:UIViewController){
-        rootViewConroller.view.addSubview(shared.progressView)
-        shared.activity.startAnimating()
+    private class func runOnMain(_ work: @escaping () -> Void) {
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.async(execute: work)
+        }
     }
-    class func stop(){
-        shared.activity.stopAnimating()
-        shared.progressView.removeFromSuperview()
+
+    class func show(rootViewConroller: UIViewController) {
+        runOnMain { [weak rootViewConroller] in
+            guard let containerView = rootViewConroller?.view else { return }
+            let overlay = shared.progressView
+            overlay.removeFromSuperview()
+            containerView.addSubview(overlay)
+            // 跟随当前容器尺寸变化，支持折叠、展开、旋转及非全屏展示。
+            NSLayoutConstraint.activate([
+                overlay.leadingAnchor.constraint(equalTo: containerView.leadingAnchor),
+                overlay.trailingAnchor.constraint(equalTo: containerView.trailingAnchor),
+                overlay.topAnchor.constraint(equalTo: containerView.topAnchor),
+                overlay.bottomAnchor.constraint(equalTo: containerView.bottomAnchor)
+            ])
+            shared.activity.startAnimating()
+        }
+    }
+
+    class func stop() {
+        runOnMain {
+            shared.activity.stopAnimating()
+            shared.progressView.removeFromSuperview()
+        }
     }
 }

@@ -29,10 +29,15 @@ public class DYMPayWallController: UIViewController, UIGestureRecognizerDelegate
     var currentPaywallId:String?
     var extras:[String:Any]?
     
-    // MARK: - 手势识别器
+    // MARK: - 手势识别器与交互式转场
+    var interactiveTransitionDelegate: DYMPaywallInteractiveTransitionDelegate?
     private var panGestureRecognizer: UIPanGestureRecognizer?
     private var edgePanGestureRecognizer: UIScreenEdgePanGestureRecognizer?
     private var initialTouchPoint: CGPoint = .zero
+    private var isInteractiveDismissInProgress: Bool = false
+    private var activeInteractiveDirection: DYMPaywallInteractiveDismissDirection?
+    private var interactiveStartTranslation: CGPoint = .zero
+    private var shouldIgnoreCurrentPanGesture: Bool = false
 
     
     lazy var activity:UIActivityIndicatorView = {
@@ -173,10 +178,12 @@ public class DYMPayWallController: UIViewController, UIGestureRecognizerDelegate
         self.trackWithPayWallInfo(eventName: "EXIT_PAYWALL")
         stopLoadingTimer()
         removeScriptMessageHandlers()
-        // 清理转场代理，避免内存泄漏
-        self.transitioningDelegate = nil
-        // 清理手势识别器，避免内存泄漏
-        cleanupGestureRecognizers()
+        if self.isBeingDismissed || self.isMovingFromParent {
+            // 仅在页面真正关闭时清理转场代理与手势，避免弹出隐私协议/条款页返回后手势失效
+            self.transitioningDelegate = nil
+            self.interactiveTransitionDelegate = nil
+            cleanupGestureRecognizers()
+        }
         self.delegate?.payWallDidDisappear?(baseViewController: self)
     }
     
@@ -248,35 +255,177 @@ public class DYMPayWallController: UIViewController, UIGestureRecognizerDelegate
     deinit {
         DYMLogManager.debugLog("DYMPayWallController deinit")
     }
+    // MARK: - 交互式转场辅助方法
+    private var supportsInteractiveDismiss: Bool {
+        guard let transitionDelegate = interactiveTransitionDelegate,
+              transitioningDelegate === transitionDelegate,
+              presentingViewController != nil,
+              presentedViewController == nil else {
+            return false
+        }
+        return true
+    }
+
+    private func clampedInteractiveProgress(_ rawProgress: CGFloat) -> CGFloat {
+        return min(max(rawProgress, 0.001), 0.999)
+    }
+
+    @discardableResult
+    private func startInteractiveDismissIfPossible(direction: DYMPaywallInteractiveDismissDirection,
+                                                   startTranslation: CGPoint,
+                                                   initialProgress: CGFloat) -> Bool {
+        guard !isInteractiveDismissInProgress,
+              transitionCoordinator == nil,
+              supportsInteractiveDismiss,
+              let transitionDelegate = interactiveTransitionDelegate else {
+            return false
+        }
+
+        let interactionController = transitionDelegate.beginInteractiveDismiss(direction: direction)
+        isInteractiveDismissInProgress = true
+        activeInteractiveDirection = direction
+        interactiveStartTranslation = startTranslation
+
+        var didCompleteWithoutCancel = false
+        var hasCleanedUp = false
+        let cleanupInteractiveState = {
+            guard !hasCleanedUp else { return }
+            hasCleanedUp = true
+            self.isInteractiveDismissInProgress = false
+            self.activeInteractiveDirection = nil
+            self.interactiveStartTranslation = .zero
+            transitionDelegate.clearInteractiveDismiss()
+        }
+
+        dismiss(animated: true) {
+            cleanupInteractiveState()
+            let didDismiss = didCompleteWithoutCancel || (self.presentingViewController == nil)
+            if didDismiss {
+                self.delegate?.clickCloseButton?(baseViewController: self)
+            }
+        }
+
+        guard let coordinator = transitionCoordinator else {
+            cleanupInteractiveState()
+            return false
+        }
+
+        coordinator.animate(alongsideTransition: nil) { context in
+            didCompleteWithoutCancel = !context.isCancelled
+            cleanupInteractiveState()
+        }
+
+        interactionController.update(clampedInteractiveProgress(initialProgress))
+        return true
+    }
+
     // MARK: - 手势处理方法
     @objc private func handlePanGesture(_ gesture: UIPanGestureRecognizer) {
-        let translation = gesture.translation(in: view)
-        let velocity = gesture.velocity(in: view)
-        
+        // 使用静止坐标系测量位移与速度，避免交互式转场移动 self.view.frame 时引起手势坐标反馈抖动
+        let coordinateView = view.window ?? view.superview ?? view
+        let translation = gesture.translation(in: coordinateView)
+        let velocity = gesture.velocity(in: coordinateView)
+
+        if supportsInteractiveDismiss || isInteractiveDismissInProgress {
+            handleInteractivePanGesture(gesture, translation: translation, velocity: velocity)
+            return
+        }
+
+        handleFallbackPanGesture(gesture, translation: translation, velocity: velocity)
+    }
+
+    private func handleInteractivePanGesture(_ gesture: UIPanGestureRecognizer,
+                                             translation: CGPoint,
+                                             velocity: CGPoint) {
         switch gesture.state {
         case .began:
             initialTouchPoint = gesture.location(in: view)
-            
+            shouldIgnoreCurrentPanGesture = false
+
+        case .changed:
+            if isInteractiveDismissInProgress {
+                guard activeInteractiveDirection == .down,
+                      let interactionController = interactiveTransitionDelegate?.interactionController else {
+                    return
+                }
+                let effectiveY = max(0, translation.y - interactiveStartTranslation.y)
+                let progress = effectiveY / max(view.bounds.height, 1.0)
+                interactionController.update(clampedInteractiveProgress(progress))
+                return
+            }
+
+            guard !shouldIgnoreCurrentPanGesture else { return }
+
+            // 若手势明显以横向为主（如 H5 轮播滑动），本次手势不触发下拉关闭
+            if abs(translation.x) > abs(translation.y) && abs(translation.x) > 8 {
+                shouldIgnoreCurrentPanGesture = true
+                return
+            }
+
+            // 仅在网页已滚动到顶部且明确向下拖动时启动交互式退场，避免与网页滚动冲突
+            if translation.y > 0 && abs(translation.y) > abs(translation.x) && webView.scrollView.contentOffset.y <= 0.5 {
+                startInteractiveDismissIfPossible(direction: .down,
+                                                  startTranslation: translation,
+                                                  initialProgress: 0.001)
+            }
+
+        case .ended:
+            shouldIgnoreCurrentPanGesture = false
+            guard isInteractiveDismissInProgress,
+                  activeInteractiveDirection == .down,
+                  let interactionController = interactiveTransitionDelegate?.interactionController else {
+                return
+            }
+            let effectiveY = max(0, translation.y - interactiveStartTranslation.y)
+            let progress = effectiveY / max(view.bounds.height, 1.0)
+            let shouldDismiss = (progress > 0.3 && velocity.y >= -300) || velocity.y > 500
+            if shouldDismiss {
+                interactionController.finish()
+            } else {
+                interactionController.cancel()
+            }
+
+        case .cancelled, .failed:
+            shouldIgnoreCurrentPanGesture = false
+            guard isInteractiveDismissInProgress,
+                  activeInteractiveDirection == .down,
+                  let interactionController = interactiveTransitionDelegate?.interactionController else {
+                return
+            }
+            interactionController.cancel()
+
+        default:
+            break
+        }
+    }
+
+    private func handleFallbackPanGesture(_ gesture: UIPanGestureRecognizer,
+                                          translation: CGPoint,
+                                          velocity: CGPoint) {
+        switch gesture.state {
+        case .began:
+            initialTouchPoint = gesture.location(in: view)
+
         case .changed:
             // 只允许向下滑动
             if translation.y > 0 {
-                let progress = min(translation.y / view.bounds.height, 1.0)
+                let progress = min(translation.y / max(view.bounds.height, 1.0), 1.0)
                 view.transform = CGAffineTransform(translationX: 0, y: translation.y * 0.3)
                 view.alpha = 1.0 - progress * 0.3
             }
-            
-        case .ended, .cancelled:
+
+        case .ended:
             let shouldDismiss = translation.y > view.bounds.height * 0.3 || velocity.y > 500
-            
+
             if shouldDismiss {
                 // 执行关闭动画
                 UIView.animate(withDuration: 0.3, animations: { [weak self] in
                     self?.view.transform = CGAffineTransform(translationX: 0, y: self?.view.bounds.height ?? 0)
                     self?.view.alpha = 0
                 }) { [weak self] _ in
-                    // 使用和关闭按钮一样的方法
-                    self?.dismiss(animated: true) {
-                        self?.delegate?.clickCloseButton?(baseViewController: self!)
+                    guard let self = self else { return }
+                    self.dismiss(animated: false) {
+                        self.delegate?.clickCloseButton?(baseViewController: self)
                     }
                 }
             } else {
@@ -286,66 +435,149 @@ public class DYMPayWallController: UIViewController, UIGestureRecognizerDelegate
                     self?.view.alpha = 1.0
                 }
             }
-            
+
+        case .cancelled, .failed:
+            UIView.animate(withDuration: 0.3) { [weak self] in
+                self?.view.transform = .identity
+                self?.view.alpha = 1.0
+            }
+
         default:
             break
         }
     }
-    
-    
-     @objc private func handleEdgePanGesture(_ gesture: UIScreenEdgePanGestureRecognizer) {
-         let translation = gesture.translation(in: view)
-         let velocity = gesture.velocity(in: view)
-         
-         switch gesture.state {
-         case .began:
-             initialTouchPoint = gesture.location(in: view)
-             
-         case .changed:
-             // 只允许向右滑动
-             if translation.x > 0 {
-                 let progress = min(translation.x / view.bounds.width, 1.0)
-                 view.transform = CGAffineTransform(translationX: translation.x * 0.3, y: 0)
-                 view.alpha = 1.0 - progress * 0.3
-             }
-             
-         case .ended, .cancelled:
-             let shouldDismiss = translation.x > view.bounds.width * 0.3 || velocity.x > 500
-             
-             if shouldDismiss {
+
+    @objc private func handleEdgePanGesture(_ gesture: UIScreenEdgePanGestureRecognizer) {
+        let coordinateView = view.window ?? view.superview ?? view
+        let translation = gesture.translation(in: coordinateView)
+        let velocity = gesture.velocity(in: coordinateView)
+
+        if supportsInteractiveDismiss || isInteractiveDismissInProgress {
+            handleInteractiveEdgePanGesture(gesture, translation: translation, velocity: velocity)
+            return
+        }
+
+        handleFallbackEdgePanGesture(gesture, translation: translation, velocity: velocity)
+    }
+
+    private func handleInteractiveEdgePanGesture(_ gesture: UIScreenEdgePanGestureRecognizer,
+                                                 translation: CGPoint,
+                                                 velocity: CGPoint) {
+        switch gesture.state {
+        case .began:
+            initialTouchPoint = gesture.location(in: view)
+
+        case .changed:
+            if isInteractiveDismissInProgress {
+                guard activeInteractiveDirection == .right,
+                      let interactionController = interactiveTransitionDelegate?.interactionController else {
+                    return
+                }
+                let effectiveX = max(0, translation.x - interactiveStartTranslation.x)
+                let progress = effectiveX / max(view.bounds.width, 1.0)
+                interactionController.update(clampedInteractiveProgress(progress))
+                return
+            }
+
+            if translation.x > 0 {
+                let initialProgress = translation.x / max(view.bounds.width, 1.0)
+                startInteractiveDismissIfPossible(direction: .right,
+                                                  startTranslation: .zero,
+                                                  initialProgress: initialProgress)
+            }
+
+        case .ended:
+            guard isInteractiveDismissInProgress,
+                  activeInteractiveDirection == .right,
+                  let interactionController = interactiveTransitionDelegate?.interactionController else {
+                return
+            }
+            let effectiveX = max(0, translation.x - interactiveStartTranslation.x)
+            let progress = effectiveX / max(view.bounds.width, 1.0)
+            let shouldDismiss = (progress > 0.3 && velocity.x >= -300) || velocity.x > 500
+            if shouldDismiss {
+                interactionController.finish()
+            } else {
+                interactionController.cancel()
+            }
+
+        case .cancelled, .failed:
+            guard isInteractiveDismissInProgress,
+                  activeInteractiveDirection == .right,
+                  let interactionController = interactiveTransitionDelegate?.interactionController else {
+                return
+            }
+            interactionController.cancel()
+
+        default:
+            break
+        }
+    }
+
+    private func handleFallbackEdgePanGesture(_ gesture: UIScreenEdgePanGestureRecognizer,
+                                              translation: CGPoint,
+                                              velocity: CGPoint) {
+        switch gesture.state {
+        case .began:
+            initialTouchPoint = gesture.location(in: view)
+
+        case .changed:
+            // 只允许向右滑动
+            if translation.x > 0 {
+                let progress = min(translation.x / max(view.bounds.width, 1.0), 1.0)
+                view.transform = CGAffineTransform(translationX: translation.x * 0.3, y: 0)
+                view.alpha = 1.0 - progress * 0.3
+            }
+
+        case .ended:
+            let shouldDismiss = translation.x > view.bounds.width * 0.3 || velocity.x > 500
+
+            if shouldDismiss {
                 // 执行关闭动画
                 UIView.animate(withDuration: 0.3, animations: { [weak self] in
                     self?.view.transform = CGAffineTransform(translationX: self?.view.bounds.width ?? 0, y: 0)
                     self?.view.alpha = 0
                 }) { [weak self] _ in
-                    // 使用和关闭按钮一样的方法
-                    self?.dismiss(animated: true) {
-                        self?.delegate?.clickCloseButton?(baseViewController: self!)
+                    guard let self = self else { return }
+                    self.dismiss(animated: false) {
+                        self.delegate?.clickCloseButton?(baseViewController: self)
                     }
                 }
-              
-             } else {
+            } else {
                 // 恢复原位置
                 UIView.animate(withDuration: 0.3) { [weak self] in
                     self?.view.transform = .identity
                     self?.view.alpha = 1.0
                 }
-             }
-             
-         default:
-             break
-         }
-     }
+            }
 
-  
-    
+        case .cancelled, .failed:
+            UIView.animate(withDuration: 0.3) { [weak self] in
+                self?.view.transform = .identity
+                self?.view.alpha = 1.0
+            }
+
+        default:
+            break
+        }
+    }
+
     // MARK: - UIGestureRecognizerDelegate
     public func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        // 避免左边缘侧滑与通用下滑手势同时触发
+        if (gestureRecognizer == panGestureRecognizer && otherGestureRecognizer == edgePanGestureRecognizer) ||
+           (gestureRecognizer == edgePanGestureRecognizer && otherGestureRecognizer == panGestureRecognizer) {
+            return false
+        }
         // 允许手势同时识别，避免与 WebView 滚动冲突
         return true
     }
     
     public func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        // 左边缘侧滑优先于通用下滑手势
+        if gestureRecognizer == edgePanGestureRecognizer && otherGestureRecognizer == panGestureRecognizer {
+            return true
+        }
         // 确保我们的手势优先级更高
         if gestureRecognizer == panGestureRecognizer || gestureRecognizer == edgePanGestureRecognizer {
             return false
@@ -434,15 +666,17 @@ extension DYMPayWallController: WKNavigationDelegate, WKScriptMessageHandler {
         }else if message.name == "vip_restore" {
 
             ProgressView.show(rootViewConroller: self)
-            DYMobileSDK.restorePurchase {[weak self] receipt, purchaseResult,purchasedProduct ,error in
-                ProgressView.stop()
-                guard let self = self else { return }
-                self.completion?(receipt,purchaseResult,purchasedProduct,error)
-                if error == nil {
-                    self.trackWithPayWallInfo(eventName: "RESTORE_PURCHASE_SUCCESS")
-                    self.dismiss(animated: true, completion: nil)
-                } else {
-                    self.trackWithPayWallInfo(eventName: "RESTORE_PURCHASE_FAIL")
+            DYMobileSDK.restorePurchase { [weak self] receipt, purchaseResult, purchasedProduct, error in
+                Self.runOnMain {
+                    ProgressView.stop()
+                    guard let self = self else { return }
+                    self.completion?(receipt, purchaseResult, purchasedProduct, error)
+                    if error == nil {
+                        self.trackWithPayWallInfo(eventName: "RESTORE_PURCHASE_SUCCESS")
+                        self.dismiss(animated: true, completion: nil)
+                    } else {
+                        self.trackWithPayWallInfo(eventName: "RESTORE_PURCHASE_FAIL")
+                    }
                 }
             }
             
@@ -483,18 +717,28 @@ extension DYMPayWallController: WKNavigationDelegate, WKScriptMessageHandler {
     func buyWithProductId(_ productId:String, productPrice:String? = nil) {
         ProgressView.show(rootViewConroller: self)
         UserProperties.userSubscriptionPurchasedSourcesType = .DYPaywall//以更新用户购买来源属性
-        DYMobileSDK.purchase(productId: productId, productPrice: productPrice) { [weak self] receipt, purchaseResult,purchasedProduct, error in
-            ProgressView.stop()
-            guard let self = self else { return }
-            self.completion?(receipt,purchaseResult,purchasedProduct,error)
-            if error == nil {
-                self.trackWithPayWallInfo(eventName: "PURCHASE_SUCCESS")
+        DYMobileSDK.purchase(productId: productId, productPrice: productPrice) { [weak self] receipt, purchaseResult, purchasedProduct, error in
+            Self.runOnMain {
+                ProgressView.stop()
+                guard let self = self else { return }
+                self.completion?(receipt, purchaseResult, purchasedProduct, error)
+                if error == nil {
+                    self.trackWithPayWallInfo(eventName: "PURCHASE_SUCCESS")
 
-                self.dismiss(animated: true, completion: nil)
-            } else {
-                self.trackWithPayWallInfo(eventName: "PURCHASE_FAIL")
-                self.eventManager.track(event: "PURCHASE_FAIL_DETAIL", extra: error?.debugDescription)
+                    self.dismiss(animated: true, completion: nil)
+                } else {
+                    self.trackWithPayWallInfo(eventName: "PURCHASE_FAIL")
+                    self.eventManager.track(event: "PURCHASE_FAIL_DETAIL", extra: error?.debugDescription)
+                }
             }
+        }
+    }
+
+    static func runOnMain(_ work: @escaping () -> Void) {
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.async(execute: work)
         }
     }
 

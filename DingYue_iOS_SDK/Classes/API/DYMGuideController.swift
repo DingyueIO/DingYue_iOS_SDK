@@ -94,8 +94,7 @@ public class DYMGuideController: UIViewController {
         guard let launchView = self.loadLaunchScreen() else {
                   return nil
         }
-        // 设置 launchScreenView 的 frame 以适应整个屏幕
-        launchView.frame = self.view.bounds
+        launchView.translatesAutoresizingMaskIntoConstraints = false
         return launchView
     }()
 
@@ -114,6 +113,12 @@ public class DYMGuideController: UIViewController {
         // 使用 launchScreenView
         if let launchView = launchScreenView {
             self.view.addSubview(launchView)
+            NSLayoutConstraint.activate([
+                launchView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+                launchView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+                launchView.topAnchor.constraint(equalTo: view.topAnchor),
+                launchView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+            ])
         }
         view.addSubview(customIndicatiorV)
         NSLayoutConstraint.activate([
@@ -363,14 +368,17 @@ extension DYMGuideController: WKNavigationDelegate, WKScriptMessageHandler {
         }else if message.name == "guide_restore" {
 
             ProgressView.show(rootViewConroller: self)
-            DYMobileSDK.restorePurchase { receipt, purchaseResult, purchasedProduct,error in
-                ProgressView.stop()
-                self.completion?(receipt,purchaseResult,purchasedProduct,error)
-                if error == nil {
-                    self.trackWithPayWallInfo(eventName: "GUIDE_RESTORE_PURCHASE_SUCCESS")
-                    self.dismiss(animated: true, completion: nil)
-                } else {
-                    self.trackWithPayWallInfo(eventName: "GUIDE_RESTORE_PURCHASE_FAIL")
+            DYMobileSDK.restorePurchase { [weak self] receipt, purchaseResult, purchasedProduct, error in
+                Self.runOnMain {
+                    ProgressView.stop()
+                    guard let self = self else { return }
+                    self.completion?(receipt, purchaseResult, purchasedProduct, error)
+                    if error == nil {
+                        self.trackWithPayWallInfo(eventName: "GUIDE_RESTORE_PURCHASE_SUCCESS")
+                        self.dismiss(animated: true, completion: nil)
+                    } else {
+                        self.trackWithPayWallInfo(eventName: "GUIDE_RESTORE_PURCHASE_FAIL")
+                    }
                 }
             }
             self.delegate?.clickGuideRestoreButton?(baseViewController: self)
@@ -427,17 +435,28 @@ extension DYMGuideController: WKNavigationDelegate, WKScriptMessageHandler {
     func buyWithProductId(_ productId:String, productPrice:String? = nil) {
         ProgressView.show(rootViewConroller: self)
         UserProperties.userSubscriptionPurchasedSourcesType = .DYGuidePage//以更新用户购买来源属性
-        DYMobileSDK.purchase(productId: productId, productPrice: productPrice) { receipt, purchaseResult,purchasedProduct, error in
-            ProgressView.stop()
-            self.completion?(receipt,purchaseResult,purchasedProduct,error)
-            if error == nil {
-                self.trackWithPayWallInfo(eventName: "GUIDE_PURCHASE_SUCCESS")
+        DYMobileSDK.purchase(productId: productId, productPrice: productPrice) { [weak self] receipt, purchaseResult, purchasedProduct, error in
+            Self.runOnMain {
+                ProgressView.stop()
+                guard let self = self else { return }
+                self.completion?(receipt, purchaseResult, purchasedProduct, error)
+                if error == nil {
+                    self.trackWithPayWallInfo(eventName: "GUIDE_PURCHASE_SUCCESS")
 
-                self.dismiss(animated: true, completion: nil)
-            } else {
-                self.trackWithPayWallInfo(eventName: "GUIDE_PURCHASE_FAIL")
-                self.eventManager.track(event: "GUIDE_PURCHASE_FAIL_DETAIL", extra: error?.debugDescription)
+                    self.dismiss(animated: true, completion: nil)
+                } else {
+                    self.trackWithPayWallInfo(eventName: "GUIDE_PURCHASE_FAIL")
+                    self.eventManager.track(event: "GUIDE_PURCHASE_FAIL_DETAIL", extra: error?.debugDescription)
+                }
             }
+        }
+    }
+
+    static func runOnMain(_ work: @escaping () -> Void) {
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.async(execute: work)
         }
     }
 
